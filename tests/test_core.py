@@ -188,3 +188,34 @@ def test_bert_adapter_with_fake_mount():
     assert p.target == "Cas A" and p.tracking and p.ra_deg is not None
     FakeMount.connected = False
     assert prov.get() is None
+
+
+def _script(tmp_path, body):
+    import stat
+    import sys as _sys
+    p = tmp_path / "rtl_tcp"
+    p.write_text("#!/bin/sh\n" + body.replace("PY", _sys.executable) + "\n")
+    p.chmod(p.stat().st_mode | stat.S_IEXEC)
+    return str(p)
+
+
+def test_usb_source_starts_and_stops_rtl_tcp(tmp_path):
+    from pancar.launcher import UsbSource
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    exe = _script(tmp_path, 'cd "%s" && exec PY -m pancar.simulator "$@"' % root)
+    src = UsbSource(exe).open()
+    try:
+        assert src.server.alive and src.tuner == "R820T/R820T2"
+        src.set_center_freq(98.0e6)
+        assert src.read(20000).size == 20000
+    finally:
+        src.close()
+    assert src.server.proc is None
+
+
+def test_usb_source_explains_busy_device(tmp_path):
+    from pancar.launcher import UsbSource
+    from pancar.rtltcp import RtlTcpError
+    exe = _script(tmp_path, 'echo "Found 1 device(s):"; echo "usb_claim_interface error -6"; exit 1')
+    with pytest.raises(RtlTcpError, match="busy"):
+        UsbSource(exe, timeout_s=3).open()

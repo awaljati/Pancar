@@ -40,17 +40,28 @@ BERT mount software is included.
 
 ## How it talks to the RTL-SDR
 
-Pancar does **not** link to `librtlsdr`. The dongle is opened by the
-standard `rtl_tcp` server (part of the rtl-sdr tools), and Pancar reads the
-IQ stream over a TCP socket. This keeps Pancar free of GPL code, so it can
-be distributed under any licence.
+Pancar does **not** link to `librtlsdr`. It uses the standard `rtl_tcp` program
+(part of the rtl-sdr tools) and reads the IQ stream over a local TCP socket.
+This keeps Pancar free of GPL code, so it can be distributed under any licence.
 
-```bash
-rtl_tcp -a 127.0.0.1 -p 1234        # leave running, then press Start in Pancar
-```
+With the input **RTL-SDR (USB)** Pancar starts and stops `rtl_tcp` by itself,
+hidden in the background, so you only press **Start**. `rtl_tcp` is found:
 
-On Windows, `rtl_tcp.exe` is included in the RTL-SDR Blog / osmocom
-release zip.
+1. at the path you selected once (Pancar asks if it cannot find it),
+2. next to Pancar as `rtl_tcp.exe`, `rtl_tcp/rtl_tcp.exe` or `rtl_tcp/x64/rtl_tcp.exe`,
+3. on the system PATH.
+
+On Windows, get `Release.zip` from
+[rtlsdrblog/rtl-sdr-blog releases](https://github.com/rtlsdrblog/rtl-sdr-blog/releases),
+unzip it next to Pancar as a folder called `rtl_tcp`, and you are done. The
+dongle needs the WinUSB driver (Zadig); if it already works in SDR#, it is fine.
+Close other SDR programs first, because only one program can use the dongle.
+
+Other inputs:
+- **rtl_tcp (network)**: connect to an `rtl_tcp` already running, e.g. on a
+  Raspberry Pi at the dish: `rtl_tcp -a 0.0.0.0 -p 1234`.
+- **Simulation**: no hardware needed. `python -m pancar.simulator -p 1234` also
+  runs a fake `rtl_tcp` server.
 
 ## Install and run
 

@@ -29,6 +29,7 @@ import numpy as np  # noqa: E402
 from . import __version__, dsp, hi  # noqa: E402
 from .pointing import ManualPointing, Site, parse_angle  # noqa: E402
 from .recorder import Recorder  # noqa: E402
+from .launcher import UsbSource, find_rtl_tcp  # noqa: E402
 from .rtltcp import RtlTcpSource  # noqa: E402
 from .simulator import SimulatedSource  # noqa: E402
 from .spectrometer import Spectrometer  # noqa: E402
@@ -37,6 +38,8 @@ from .velocity import HI_FREQ_HZ  # noqa: E402
 R820T_GAINS = [0.0, 0.9, 1.4, 2.7, 3.7, 7.7, 8.7, 12.5, 14.4, 15.7, 16.6, 19.7, 20.7,
                22.9, 25.4, 28.0, 29.7, 32.8, 33.8, 36.4, 37.2, 38.6, 40.2, 42.1, 43.4,
                43.9, 44.5, 48.0, 49.6]
+SRC_USB, SRC_NET, SRC_SIM = "RTL-SDR (USB)", "rtl_tcp (network)", "Simulation"
+SOURCES = [SRC_USB, SRC_NET, SRC_SIM]
 SAMPLE_RATES = ["0.25", "1.024", "1.4", "2.048", "2.4", "2.56"]
 FFT_SIZES = ["256", "512", "1024", "2048", "4096", "8192"]
 
@@ -56,7 +59,7 @@ def app_dir():
 
 class Config(dict):
     DEFAULTS = {
-        "source": "Simulation", "host": "127.0.0.1", "port": 1234,
+        "source": "RTL-SDR (USB)", "rtl_tcp_path": "", "host": "127.0.0.1", "port": 1234,
         "center_mhz": HI_FREQ_HZ / 1e6, "rate_msps": "2.4", "gain": "38.6",
         "nfft": "1024", "ppm": 0, "bias_tee": False,
         "site_lat": -6.8915, "site_lon": 107.6107, "site_h": 770.0,
@@ -96,7 +99,7 @@ class SpectrometerView(ctk.CTkFrame):
         self.engine = None
         self.off = None                             # OFF reference Spectrum
         self.recorder = None
-        self.hi_mode = tk.BooleanVar(value=True)
+        self.hi_mode = tk.BooleanVar(value=False)
         self.autosave = tk.BooleanVar(value=False)
         self._last_err = 0
         self._wf_extent = None
@@ -149,8 +152,8 @@ class SpectrometerView(ctk.CTkFrame):
         # --- source
         s = self._section("Source")
         self.src_opt = self._row(s, "Input", ctk.CTkOptionMenu(
-            s, values=["Simulation", "rtl_tcp"], width=110, command=lambda _: self._src_changed()))
-        self.src_opt.set(c["source"])
+            s, values=SOURCES, width=150, command=lambda _: self._src_changed()))
+        self.src_opt.set(c["source"] if c["source"] in SOURCES else SOURCES[0])
         self.host_e = self._row(s, "Host", self._entry(s, c["host"]))
         self.port_e = self._row(s, "Port", self._entry(s, c["port"]))
         self.start_btn = self._full(s, ctk.CTkButton(s, text="Start", command=self.toggle))
@@ -286,7 +289,7 @@ class SpectrometerView(ctk.CTkFrame):
                               text_color="#ff6b6b" if error else DIM)
 
     def _src_changed(self):
-        net = self.src_opt.get() == "rtl_tcp"
+        net = self.src_opt.get() == SRC_NET
         state = "normal" if net else "disabled"
         self.host_e.configure(state=state)
         self.port_e.configure(state=state)
@@ -340,15 +343,28 @@ class SpectrometerView(ctk.CTkFrame):
             self.msg("Invalid setting: %s" % e, True)
             return
         provider = self._provider()
-        if self.src_opt.get() == "Simulation":
+        choice = self.src_opt.get()
+        if choice == SRC_SIM:
             src = SimulatedSource(pointing=provider, site=self.site)
+        elif choice == SRC_USB:
+            exe = find_rtl_tcp(self.cfg.get("rtl_tcp_path"))
+            if exe is None:
+                exe = self._ask_rtl_tcp()
+                if exe is None:
+                    return
+            src = UsbSource(exe)
         else:
             src = RtlTcpSource(self.host_e.get().strip(), int(self.port_e.get()))
+        self.msg("Starting %s ..." % src.name)
+        self.update_idletasks()
         try:
             src.open()
         except Exception as e:
-            self.msg("Cannot connect to rtl_tcp at %s:%s (%s). Is rtl_tcp running?"
-                     % (self.host_e.get(), self.port_e.get(), e), True)
+            if choice == SRC_USB:
+                self.msg(str(e), True)
+            else:
+                self.msg("Cannot connect to rtl_tcp at %s:%s (%s). Is rtl_tcp running?"
+                         % (self.host_e.get(), self.port_e.get(), e), True)
             return
         self.engine = Spectrometer(src, pointing=provider)
         self.engine.configure(**settings)
@@ -357,6 +373,25 @@ class SpectrometerView(ctk.CTkFrame):
         self.src_info.configure(text="Tuner: %s" % getattr(src, "tuner", "?"))
         self._save_cfg()
         self.msg("Running: %s" % src.name)
+
+    def _ask_rtl_tcp(self):
+        """rtl_tcp not found: let the user point to it once."""
+        from tkinter import messagebox
+        messagebox.showinfo(
+            "rtl_tcp needed",
+            "Pancar uses the free program rtl_tcp to talk to the RTL-SDR.\n\n"
+            "Download Release.zip from github.com/rtlsdrblog/rtl-sdr-blog/releases, "
+            "unzip it, and select rtl_tcp.exe (in the x64 folder) in the next window.\n\n"
+            "Tip: put the unzipped folder next to Pancar as 'rtl_tcp' and it is found "
+            "automatically.")
+        kw = {"filetypes": [("rtl_tcp", "rtl_tcp.exe"), ("All files", "*")]} if os.name == "nt" else {}
+        path = filedialog.askopenfilename(title="Select rtl_tcp", **kw)
+        if not path:
+            self.msg("rtl_tcp not selected.", True)
+            return None
+        self.cfg["rtl_tcp_path"] = path
+        self.cfg.save()
+        return path
 
     def stop(self):
         if self.engine:

@@ -190,3 +190,26 @@ class FakeRtlTcpServer:
             pass
         finally:
             conn.close()
+
+
+def main():
+    """Fake rtl_tcp for trying Pancar without hardware:
+        python -m pancar.simulator -p 1234
+    It accepts the same -a/-p/-d options as the real rtl_tcp."""
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Simulated rtl_tcp server")
+    ap.add_argument("-a", default="127.0.0.1")
+    ap.add_argument("-p", type=int, default=1234)
+    ap.add_argument("-d", default="0")
+    args = ap.parse_args()
+    print("Found 1 device(s): simulated RTL-SDR", flush=True)
+    while True:
+        srv = FakeRtlTcpServer(SimulatedSource(realtime=True), args.a, args.p).start()
+        print("listening...", flush=True)
+        srv._thread.join()
+        srv.stop()
+
+
+if __name__ == "__main__":
+    main()
