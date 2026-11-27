@@ -14,7 +14,10 @@ astropy          BSD-3-Clause             coordinates, time, FITS, LSR
 matplotlib       Matplotlib License       spectrum and waterfall plots
                  (PSF-based, permissive)
 
-Not bundled (separate program the user runs):
-rtl_tcp          GPL-2.0-or-later         RTL-SDR -> TCP stream
-If rtl_tcp.exe is shipped together with Pancar, ship it unmodified with
-its licence text and a link to its source code.
+Included as separate programs (folder rtl_tcp/, unmodified, not linked):
+rtl_tcp, rtl_test,  GPL-2.0-or-later         RTL-SDR -> TCP stream, dongle test,
+rtl_biast, rtlsdr.dll                        bias-tee switch
+  Source: https://github.com/rtlsdrblog/rtl-sdr-blog
+  Pancar talks to rtl_tcp only over a local TCP socket. See rtl_tcp/README.txt.
+  When distributing, include the GPL-2.0 text (rtl_tcp/COPYING.txt) and the
+  source link above.

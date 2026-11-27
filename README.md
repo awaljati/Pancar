@@ -51,10 +51,10 @@ hidden in the background, so you only press **Start**. `rtl_tcp` is found:
 2. next to Pancar as `rtl_tcp.exe`, `rtl_tcp/rtl_tcp.exe` or `rtl_tcp/x64/rtl_tcp.exe`,
 3. on the system PATH.
 
-On Windows, get `Release.zip` from
-[rtlsdrblog/rtl-sdr-blog releases](https://github.com/rtlsdrblog/rtl-sdr-blog/releases),
-unzip it next to Pancar as a folder called `rtl_tcp`, and you are done. The
-dongle needs the WinUSB driver (Zadig); if it already works in SDR#, it is fine.
+On Windows, `rtl_tcp` (RTL-SDR Blog build, supports the V4) is **already
+included** in the `rtl_tcp/` folder, so there is nothing to install. The
+dongle needs the WinUSB driver (Zadig); if it already works in SDR#, it is
+fine. On Linux/macOS install the rtl-sdr package (it provides `rtl_tcp`).
 Close other SDR programs first, because only one program can use the dongle.
 
 Other inputs:

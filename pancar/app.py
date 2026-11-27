@@ -100,6 +100,8 @@ class SpectrometerView(ctk.CTkFrame):
         self.off = None                             # OFF reference Spectrum
         self.recorder = None
         self.hi_mode = tk.BooleanVar(value=False)
+        self.show_blk = tk.BooleanVar(value=False)
+        self._leg_key = None
         self.autosave = tk.BooleanVar(value=False)
         self._last_err = 0
         self._wf_extent = None
@@ -183,6 +185,7 @@ class SpectrometerView(ctk.CTkFrame):
         s = self._section("Integration")
         self.integ_lbl = self._full(s, ctk.CTkLabel(s, text="—", anchor="w", justify="left"))
         self._full(s, ctk.CTkButton(s, text="Reset integration", command=self.reset_integration))
+        self._full(s, ctk.CTkCheckBox(s, text="Show live block (0.1 s)", variable=self.show_blk))
         row = ctk.CTkFrame(s, fg_color="transparent")
         ctk.CTkCheckBox(row, text="Auto-save every", variable=self.autosave,
                         width=20).pack(side="left")
@@ -261,12 +264,11 @@ class SpectrometerView(ctk.CTkFrame):
             for sp in a.spines.values():
                 sp.set_color("#3a3f4b")
         self.ax.grid(color="#2a2e37", lw=0.6)
-        (self.line_blk,) = self.ax.plot([], [], color="#5c6577", lw=0.6, label="last block")
+        (self.line_blk,) = self.ax.plot([], [], color="#5c6577", lw=0.6, label="live block")
         (self.line_int,) = self.ax.plot([], [], color=ACCENT, lw=1.2, label="integrated")
         (self.line_off,) = self.ax.plot([], [], color=WARM, lw=0.9, alpha=0.8, label="OFF")
         self.zero = self.ax.axhline(0, color="#3a3f4b", lw=0.8, visible=False)
-        self.leg = self.ax.legend(loc="upper right", fontsize=8, facecolor=PANEL, edgecolor="#3a3f4b",
-                       labelcolor=FG)
+        self.leg = None
         self.title = self.ax.set_title("", color=FG, fontsize=10, loc="left")
         self.wf = self.axw.imshow(np.zeros((2, 2)), aspect="auto", cmap="inferno",
                                   origin="upper", interpolation="nearest")
@@ -585,7 +587,7 @@ class SpectrometerView(ctk.CTkFrame):
             self.line_blk.set_visible(False)
             self.line_off.set_visible(False)
             self.zero.set_visible(True)
-            self.leg.set_visible(False)
+            self._legend([])
             self.ax.set_xlabel("v_LSR [km/s]" if r.lsr_ok else "v_topo [km/s] (no pointing → no LSR)",
                                color=DIM, fontsize=9)
             self.ax.set_ylabel(r.unit, color=DIM, fontsize=9)
@@ -596,17 +598,19 @@ class SpectrometerView(ctk.CTkFrame):
                                   else "OFF: none (using baseline fit)")
         else:
             self.zero.set_visible(False)
-            self.leg.set_visible(True)
             y = dsp.to_db(spec.power)
             self.line_int.set_data(f_mhz, y)
             blk = eng.latest
-            self.line_blk.set_visible(blk is not None and blk.shape == spec.power.shape)
+            self.line_blk.set_visible(self.show_blk.get() and blk is not None
+                                      and blk.shape == spec.power.shape)
             if self.line_blk.get_visible():
                 self.line_blk.set_data(f_mhz, dsp.to_db(blk))
             show_off = self.off is not None and self.off.power.shape == spec.power.shape
             self.line_off.set_visible(show_off)
             if show_off:
                 self.line_off.set_data(f_mhz, dsp.to_db(self.off.power))
+            self._legend([ln for ln in (self.line_int, self.line_blk, self.line_off)
+                          if ln.get_visible()])
             self.ax.set_xlabel("Frequency [MHz]", color=DIM, fontsize=9)
             self.ax.set_ylabel("Power [dB, relative]", color=DIM, fontsize=9)
             self._autoscale(f_mhz, y, mode)
@@ -625,6 +629,20 @@ class SpectrometerView(ctk.CTkFrame):
                 self.wf.set_extent(extent)
                 self._wf_extent = extent
         self.canvas.draw_idle()
+
+    def _legend(self, lines):
+        """Show a legend only when more than one curve is on screen."""
+        key = tuple(ln.get_label() for ln in lines)
+        if key == self._leg_key:
+            return
+        self._leg_key = key
+        if self.leg is not None:
+            self.leg.remove()
+            self.leg = None
+        if len(lines) > 1:
+            self.leg = self.ax.legend(lines, [ln.get_label() for ln in lines], loc="upper right",
+                                      fontsize=8, facecolor=PANEL, edgecolor="#3a3f4b",
+                                      labelcolor=FG)
 
     def _autoscale(self, x, y, mode):
         """Rescale unless the user is zooming with the toolbar."""
