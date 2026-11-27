@@ -15,6 +15,8 @@ import datetime as dt
 import json
 import os
 import sys
+import threading
+import time
 import tkinter as tk
 from tkinter import filedialog
 
@@ -63,7 +65,7 @@ class Config(dict):
         "center_mhz": HI_FREQ_HZ / 1e6, "rate_msps": "2.4", "gain": "38.6",
         "nfft": "1024", "ppm": 0, "bias_tee": False,
         "site_lat": -6.8915, "site_lon": 107.6107, "site_h": 770.0,
-        "tsys": 150.0, "data_dir": "", "telescope": "", "autosave_s": 60,
+        "tsys": 150.0, "auto_connect": True, "data_dir": "", "telescope": "", "autosave_s": 60,
     }
 
     def __init__(self, path):
@@ -101,6 +103,11 @@ class SpectrometerView(ctk.CTkFrame):
         self.recorder = None
         self.hi_mode = tk.BooleanVar(value=False)
         self.show_blk = tk.BooleanVar(value=False)
+        self.autoscale_var = tk.BooleanVar(value=True)
+        self.want_run = False          # the user wants acquisition (Start pressed / auto)
+        self._conn = None              # [thread, source, error] while connecting
+        self._next_try = 0.0
+        self._waiting_msg = ""
         self._leg_key = None
         self.autosave = tk.BooleanVar(value=False)
         self._last_err = 0
@@ -114,6 +121,10 @@ class SpectrometerView(ctk.CTkFrame):
                                    anchor="w", text_color=DIM, height=22)
         self.status.grid(row=1, column=0, columnspan=2, sticky="ew", padx=10, pady=(0, 4))
         self.after(self.REFRESH_MS, self._tick)
+        if self.cfg.get("auto_connect", True) and self.src_opt.get() == SRC_USB:
+            self.want_run = True          # plug-and-play: connect as soon as a dongle is there
+            self._set_button("waiting")
+            self._next_try = time.monotonic() + 0.5
 
     # ================================================================ widgets
     def _section(self, title):
@@ -185,7 +196,6 @@ class SpectrometerView(ctk.CTkFrame):
         s = self._section("Integration")
         self.integ_lbl = self._full(s, ctk.CTkLabel(s, text="—", anchor="w", justify="left"))
         self._full(s, ctk.CTkButton(s, text="Reset integration", command=self.reset_integration))
-        self._full(s, ctk.CTkCheckBox(s, text="Show live block (0.1 s)", variable=self.show_blk))
         row = ctk.CTkFrame(s, fg_color="transparent")
         ctk.CTkCheckBox(row, text="Auto-save every", variable=self.autosave,
                         width=20).pack(side="left")
@@ -194,6 +204,13 @@ class SpectrometerView(ctk.CTkFrame):
         self.autosave_e.pack(side="left", padx=4)
         ctk.CTkLabel(row, text="s", text_color=DIM).pack(side="left")
         self._full(s, row)
+
+        # --- display
+        s = self._section("Display")
+        self._full(s, ctk.CTkCheckBox(s, text="Show live spectrum (smoothed)", variable=self.show_blk))
+        self._full(s, ctk.CTkCheckBox(s, text="Auto-scale", variable=self.autoscale_var))
+        self._full(s, ctk.CTkLabel(s, text="Double-click the spectrum or waterfall\nto tune there.",
+                                   text_color=DIM, anchor="w", justify="left"))
 
         # --- pointing
         s = self._section("Pointing")
@@ -264,7 +281,7 @@ class SpectrometerView(ctk.CTkFrame):
             for sp in a.spines.values():
                 sp.set_color("#3a3f4b")
         self.ax.grid(color="#2a2e37", lw=0.6)
-        (self.line_blk,) = self.ax.plot([], [], color="#5c6577", lw=0.6, label="live block")
+        (self.line_blk,) = self.ax.plot([], [], color="#5c6577", lw=0.6, label="live")
         (self.line_int,) = self.ax.plot([], [], color=ACCENT, lw=1.2, label="integrated")
         (self.line_off,) = self.ax.plot([], [], color=WARM, lw=0.9, alpha=0.8, label="OFF")
         self.zero = self.ax.axhline(0, color="#3a3f4b", lw=0.8, visible=False)
@@ -282,13 +299,20 @@ class SpectrometerView(ctk.CTkFrame):
         self.toolbar.configure(bg=BG)
         self.toolbar.pack(side="left")
         self.canvas.get_tk_widget().pack(side="top", fill="both", expand=True)
+        _home = self.toolbar.home
+
+        def home(*a):
+            self.autoscale_var.set(True)
+            _home(*a)
+        self.toolbar.home = home
+        self.canvas.mpl_connect("button_press_event", self._on_click)
         self._mode_drawn = None
 
     # ============================================================== actions
-    def msg(self, text, error=False):
+    def msg(self, text, error=False, warn=False):
         stamp = dt.datetime.now().strftime("%H:%M:%S")
-        self.status.configure(text="%s  %s" % (stamp, text),
-                              text_color="#ff6b6b" if error else DIM)
+        color = "#ff6b6b" if error else (WARM if warn else DIM)
+        self.status.configure(text="%s  %s" % (stamp, text), text_color=color)
 
     def _src_changed(self):
         net = self.src_opt.get() == SRC_NET
@@ -332,49 +356,132 @@ class SpectrometerView(ctk.CTkFrame):
         return self.manual
 
     def toggle(self):
-        if self.engine and self.engine.running:
+        if self.want_run:
             self.stop()
         else:
             self.start()
 
+    def _set_button(self, state):
+        if state == "idle":
+            th = ctk.ThemeManager.theme["CTkButton"]
+            self.start_btn.configure(text="Start", fg_color=th["fg_color"], hover_color=th["hover_color"])
+        elif state == "running":
+            self.start_btn.configure(text="Stop", fg_color="#b3473d", hover_color="#963a32")
+        else:   # connecting / waiting for a dongle
+            self.start_btn.configure(text="Stop (waiting…)", fg_color="#8a6a1f", hover_color="#735818")
+
     def start(self):
+        """User pressed Start."""
         try:
-            settings = self._read_settings()
+            self._read_settings()
             self._read_site()
         except ValueError as e:
             self.msg("Invalid setting: %s" % e, True)
             return
-        provider = self._provider()
+        self.want_run = True
+        self._waiting_msg = ""
+        self._set_button("waiting")
+        self._connect(interactive=True)
+
+    def _make_source(self, interactive):
         choice = self.src_opt.get()
+        provider = self._provider()
         if choice == SRC_SIM:
-            src = SimulatedSource(pointing=provider, site=self.site)
-        elif choice == SRC_USB:
+            return SimulatedSource(pointing=provider, site=self.site)
+        if choice == SRC_USB:
             exe = find_rtl_tcp(self.cfg.get("rtl_tcp_path"))
-            if exe is None:
+            if exe is None and interactive:
                 exe = self._ask_rtl_tcp()
-                if exe is None:
-                    return
-            src = UsbSource(exe)
-        else:
-            src = RtlTcpSource(self.host_e.get().strip(), int(self.port_e.get()))
-        self.msg("Starting %s ..." % src.name)
-        self.update_idletasks()
-        try:
-            src.open()
-        except Exception as e:
-            if choice == SRC_USB:
-                self.msg(str(e), True)
-            else:
-                self.msg("Cannot connect to rtl_tcp at %s:%s (%s). Is rtl_tcp running?"
-                         % (self.host_e.get(), self.port_e.get(), e), True)
+            if exe is None:
+                return None
+            return UsbSource(exe)
+        return RtlTcpSource(self.host_e.get().strip(), int(self.port_e.get()))
+
+    def _connect(self, interactive=False):
+        """Open the source in a background thread so the window never freezes."""
+        if self._conn is not None:
             return
-        self.engine = Spectrometer(src, pointing=provider)
-        self.engine.configure(**settings)
+        src = self._make_source(interactive)
+        if src is None:
+            self.want_run = False
+            self._set_button("idle")
+            self.msg("rtl_tcp not found: put it in the 'rtl_tcp' folder next to Pancar, "
+                     "then press Start.", True)
+            return
+        if not self._waiting_msg:
+            self.msg("Connecting to %s ..." % src.name)
+        conn = [None, src, None]
+
+        def work():
+            try:
+                src.open()
+            except Exception as e:
+                conn[2] = e
+        conn[0] = threading.Thread(target=work, daemon=True)
+        self._conn = conn
+        conn[0].start()
+
+    def _connect_done(self):
+        """Called from the refresh loop when the connect thread has finished."""
+        _, src, err = self._conn
+        self._conn = None
+        if not self.want_run:                   # user pressed Stop meanwhile
+            if err is None:
+                src.close()
+            return
+        if err is not None:
+            if self.src_opt.get() == SRC_USB:   # keep trying: plug-and-play
+                self._waiting_msg = str(err)
+                self.msg("Waiting for RTL-SDR: %s" % err, warn=True)
+                self._next_try = time.monotonic() + 2.0
+                self._set_button("waiting")
+            else:
+                self.want_run = False
+                self._set_button("idle")
+                if self.src_opt.get() == SRC_NET:
+                    self.msg("Cannot connect to rtl_tcp at %s:%s (%s). Is rtl_tcp running?"
+                             % (self.host_e.get(), self.port_e.get(), err), True)
+                else:
+                    self.msg(str(err), True)
+            return
+        try:
+            settings = self._read_settings()
+        except ValueError:
+            settings = {}
+        self.engine = Spectrometer(src, pointing=self._provider())
+        if settings:
+            self.engine.configure(**settings)
         self.engine.start()
-        self.start_btn.configure(text="Stop", fg_color="#b3473d", hover_color="#963a32")
+        self._last_err = 0
+        self._set_button("running")
         self.src_info.configure(text="Tuner: %s" % getattr(src, "tuner", "?"))
         self._save_cfg()
-        self.msg("Running: %s" % src.name)
+        self.msg(("Connected: %s" if self._waiting_msg else "Running: %s") % src.name)
+        self._waiting_msg = ""
+
+    def _supervise(self):
+        """Plug-and-play: start when a dongle appears, reconnect when it drops."""
+        if self._conn is not None:
+            if not self._conn[0].is_alive():
+                self._connect_done()
+            return
+        eng = self.engine
+        if eng is not None and not eng.running and self.want_run:
+            reason = eng.errors[-1] if eng.errors else "source closed"
+            eng.stop()
+            self.engine = None
+            if self.src_opt.get() == SRC_USB:
+                self._waiting_msg = reason
+                self.msg("RTL-SDR disconnected (%s). Waiting to reconnect..." % reason, warn=True)
+                self._set_button("waiting")
+                self._next_try = time.monotonic() + 1.0
+            else:
+                self.want_run = False
+                self._set_button("idle")
+                self.msg("Acquisition stopped: %s" % reason, True)
+            return
+        if self.want_run and self.engine is None and time.monotonic() >= self._next_try:
+            self._connect(interactive=False)
 
     def _ask_rtl_tcp(self):
         """rtl_tcp not found: let the user point to it once."""
@@ -396,10 +503,11 @@ class SpectrometerView(ctk.CTkFrame):
         return path
 
     def stop(self):
+        self.want_run = False
+        self._waiting_msg = ""
         if self.engine:
             self.engine.stop()
-        self.start_btn.configure(text="Start", fg_color=ctk.ThemeManager.theme["CTkButton"]["fg_color"],
-                                 hover_color=ctk.ThemeManager.theme["CTkButton"]["hover_color"])
+        self._set_button("idle")
         self.msg("Stopped.")
 
     def apply_settings(self):
@@ -547,17 +655,15 @@ class SpectrometerView(ctk.CTkFrame):
         self.after(self.REFRESH_MS, self._tick)
 
     def _refresh(self):
+        self._supervise()
         eng = self.engine
         p = self._provider().get() if self._provider() is not None else None
         self.pt_lbl.configure(text=p.short() if p else "no pointing")
         if eng is None:
             return
-        if eng.errors and len(eng.errors) != self._last_err:
+        if eng.running and eng.errors and len(eng.errors) != self._last_err:
             self._last_err = len(eng.errors)
             self.msg(eng.errors[-1], True)
-        if not eng.running and self.start_btn.cget("text") == "Stop":
-            self.stop()
-            self.msg("Acquisition stopped: %s" % (eng.errors[-1] if eng.errors else "source closed"), True)
 
         spec = eng.snapshot()
         if spec is None:
@@ -600,7 +706,7 @@ class SpectrometerView(ctk.CTkFrame):
             self.zero.set_visible(False)
             y = dsp.to_db(spec.power)
             self.line_int.set_data(f_mhz, y)
-            blk = eng.latest
+            blk = eng.smooth
             self.line_blk.set_visible(self.show_blk.get() and blk is not None
                                       and blk.shape == spec.power.shape)
             if self.line_blk.get_visible():
@@ -646,7 +752,10 @@ class SpectrometerView(ctk.CTkFrame):
 
     def _autoscale(self, x, y, mode):
         """Rescale unless the user is zooming with the toolbar."""
-        if self.toolbar.mode:
+        if self.toolbar.mode:              # zooming/panning: stop auto-scaling
+            self.autoscale_var.set(False)
+            return
+        if not self.autoscale_var.get():
             return
         good = np.isfinite(y)
         if not good.any():
@@ -666,7 +775,17 @@ class SpectrometerView(ctk.CTkFrame):
         self.ax.set_ylim(*self._ylim)
         self._mode_drawn = mode
 
+    def _on_click(self, ev):
+        """Double-click on the spectrum or waterfall: tune to that frequency."""
+        if not ev.dblclick or self.toolbar.mode or ev.xdata is None:
+            return
+        if ev.inaxes is self.axw or (ev.inaxes is self.ax and not self.hi_mode.get()):
+            self._set_freq(float(ev.xdata))
+            self.autoscale_var.set(True)
+            self.msg("Tuned to %.4f MHz" % ev.xdata)
+
     def shutdown(self):
+        self.want_run = False
         self._save_cfg()
         if self.engine:
             self.engine.stop()

@@ -64,6 +64,8 @@ class Spectrometer:
         self.integ = dsp.Integrator()
         self.waterfall = collections.deque(maxlen=waterfall_len)
         self.latest = None              # last single-block spectrum
+        self.smooth = None              # live spectrum, exponential average (like SDR#)
+        self.smooth_tau_s = 0.5         # time constant of the live average
         self.errors = collections.deque(maxlen=20)
         self.blocks = 0
         self.dropped = 0
@@ -156,6 +158,7 @@ class Spectrometer:
             pass
         self.integ.reset()
         self.waterfall.clear()
+        self.smooth = None
         self._integ_start = None
 
     def _loop(self):
@@ -185,6 +188,11 @@ class Spectrometer:
                     self.integ.add(psd, n / s.sample_rate_hz)
                     self.waterfall.append(dsp.to_db(psd).astype(np.float32))
                     self.latest = psd
+                    a = min(1.0, (n / s.sample_rate_hz) / max(self.smooth_tau_s, 1e-3))
+                    if self.smooth is None or self.smooth.shape != psd.shape:
+                        self.smooth = psd.copy()
+                    else:
+                        self.smooth = (1 - a) * self.smooth + a * psd
                     self.blocks += 1
                 if self.on_block:
                     self.on_block(psd, t0)

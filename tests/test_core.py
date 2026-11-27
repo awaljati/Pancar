@@ -219,3 +219,17 @@ def test_usb_source_explains_busy_device(tmp_path):
     exe = _script(tmp_path, 'echo "Found 1 device(s):"; echo "usb_claim_interface error -6"; exit 1')
     with pytest.raises(RtlTcpError, match="busy"):
         UsbSource(exe, timeout_s=3).open()
+
+
+def test_live_smoothing_tracks_level():
+    src = SimulatedSource(seed=5, realtime=False)
+    eng = Spectrometer(src)
+    eng.configure(nfft=256, block_s=0.05)
+    eng.start()
+    try:
+        time.sleep(1.0)
+        sm, integ = eng.smooth, eng.snapshot().power
+    finally:
+        eng.stop()
+    assert sm is not None and sm.shape == integ.shape
+    assert abs(np.median(sm) / np.median(integ) - 1) < 0.1
