@@ -87,7 +87,8 @@ class Config(dict):
 
 
 class SpectrometerView(ctk.CTkFrame):
-    REFRESH_MS = 250
+    REFRESH_MS = 100
+    WF_ROWS = 300
 
     def __init__(self, master, pointing=None, config_path=None, **kw):
         super().__init__(master, fg_color=BG, **kw)
@@ -102,8 +103,9 @@ class SpectrometerView(ctk.CTkFrame):
         self.off = None                             # OFF reference Spectrum
         self.recorder = None
         self.hi_mode = tk.BooleanVar(value=False)
-        self.show_blk = tk.BooleanVar(value=False)
+        self.trace_var = tk.StringVar(value="Live")
         self.autoscale_var = tk.BooleanVar(value=True)
+        self.autoscale_var.trace_add("write", lambda *_: setattr(self, "_ylim", None))
         self.want_run = False          # the user wants acquisition (Start pressed / auto)
         self._conn = None              # [thread, source, error] while connecting
         self._next_try = 0.0
@@ -207,7 +209,11 @@ class SpectrometerView(ctk.CTkFrame):
 
         # --- display
         s = self._section("Display")
-        self._full(s, ctk.CTkCheckBox(s, text="Show live spectrum (smoothed)", variable=self.show_blk))
+        row = ctk.CTkFrame(s, fg_color="transparent")
+        ctk.CTkLabel(row, text="Trace", text_color=FG).pack(side="left", padx=(0, 8))
+        ctk.CTkSegmentedButton(row, values=["Live", "Integrated", "Both"],
+                               variable=self.trace_var).pack(side="left")
+        self._full(s, row)
         self._full(s, ctk.CTkCheckBox(s, text="Auto-scale", variable=self.autoscale_var))
         self._full(s, ctk.CTkLabel(s, text="Double-click the spectrum or waterfall\nto tune there.",
                                    text_color=DIM, anchor="w", justify="left"))
@@ -281,14 +287,21 @@ class SpectrometerView(ctk.CTkFrame):
             for sp in a.spines.values():
                 sp.set_color("#3a3f4b")
         self.ax.grid(color="#2a2e37", lw=0.6)
-        (self.line_blk,) = self.ax.plot([], [], color="#5c6577", lw=0.6, label="live")
-        (self.line_int,) = self.ax.plot([], [], color=ACCENT, lw=1.2, label="integrated")
-        (self.line_off,) = self.ax.plot([], [], color=WARM, lw=0.9, alpha=0.8, label="OFF")
+        (self.line_blk,) = self.ax.plot([], [], color="#7f8aa0", lw=0.7, label="live", animated=True)
+        (self.line_int,) = self.ax.plot([], [], color=ACCENT, lw=1.2, label="integrated", animated=True)
+        (self.line_off,) = self.ax.plot([], [], color=WARM, lw=0.9, alpha=0.8, label="OFF", animated=True)
         self.zero = self.ax.axhline(0, color="#3a3f4b", lw=0.8, visible=False)
         self.leg = None
         self.title = self.ax.set_title("", color=FG, fontsize=10, loc="left")
-        self.wf = self.axw.imshow(np.zeros((2, 2)), aspect="auto", cmap="inferno",
-                                  origin="upper", interpolation="nearest")
+        self.title.set_animated(True)
+        cmap = matplotlib.colormaps["inferno"].copy()
+        cmap.set_bad("#0f1115")
+        self.wf = self.axw.imshow(np.full((2, 2), np.nan), aspect="auto", cmap=cmap,
+                                  origin="upper", interpolation="nearest", animated=True)
+        self._wf_img = None
+        self._clim = None
+        self._bg = None
+        self._full_redraw = True
         self.axw.set_xlabel("Frequency [MHz]", color=DIM, fontsize=9)
         self.axw.set_ylabel("Time ago [s]", color=DIM, fontsize=9)
         self.axw.set_title("Waterfall", color=FG, fontsize=10, loc="left")
@@ -302,11 +315,14 @@ class SpectrometerView(ctk.CTkFrame):
         _home = self.toolbar.home
 
         def home(*a):
+            self._ylim = None
             self.autoscale_var.set(True)
             _home(*a)
         self.toolbar.home = home
         self.canvas.mpl_connect("button_press_event", self._on_click)
+        self.canvas.mpl_connect("draw_event", self._on_draw)
         self._mode_drawn = None
+        self._ylim = None
 
     # ============================================================== actions
     def msg(self, text, error=False, warn=False):
@@ -648,11 +664,13 @@ class SpectrometerView(ctk.CTkFrame):
 
     # ============================================================== refresh
     def _tick(self):
+        t0 = time.perf_counter()
         try:
             self._refresh()
         except Exception as e:      # never let the refresh loop die
             self.msg("Display error: %s" % e, True)
-        self.after(self.REFRESH_MS, self._tick)
+        spent = int(1000 * (time.perf_counter() - t0))
+        self.after(max(15, self.REFRESH_MS - spent), self._tick)   # ~10 frames/s
 
     def _refresh(self):
         self._supervise()
@@ -687,9 +705,11 @@ class SpectrometerView(ctk.CTkFrame):
 
         f_mhz = spec.freqs / 1e6
         mode = "hi" if self.hi_mode.get() else "spec"
+        labels = (self.ax.get_xlabel(), self.ax.get_ylabel())
         if mode == "hi":
             r = self._reduce(spec)
             self.line_int.set_data(r.v_lsr, r.signal)
+            self.line_int.set_label("integrated")
             self.line_blk.set_visible(False)
             self.line_off.set_visible(False)
             self.zero.set_visible(True)
@@ -697,20 +717,28 @@ class SpectrometerView(ctk.CTkFrame):
             self.ax.set_xlabel("v_LSR [km/s]" if r.lsr_ok else "v_topo [km/s] (no pointing → no LSR)",
                                color=DIM, fontsize=9)
             self.ax.set_ylabel(r.unit, color=DIM, fontsize=9)
-            self._autoscale(r.v_lsr, r.signal, mode)
+            rescaled = self._autoscale(r.v_lsr, r.signal, mode)
             self.title.set_text("HI 21 cm  ·  %s  ·  peak %.1f km/s, %.3g (rms %.2g)  ·  v_corr %+.2f km/s"
                                 % (r.method, r.peak_v, r.peak_value, r.rms, r.vlsr_corr))
             self.hi_lbl.configure(text=("OFF: %.0f s integrated" % self.off.seconds) if self.off
                                   else "OFF: none (using baseline fit)")
         else:
             self.zero.set_visible(False)
-            y = dsp.to_db(spec.power)
-            self.line_int.set_data(f_mhz, y)
-            blk = eng.smooth
-            self.line_blk.set_visible(self.show_blk.get() and blk is not None
-                                      and blk.shape == spec.power.shape)
-            if self.line_blk.get_visible():
-                self.line_blk.set_data(f_mhz, dsp.to_db(blk))
+            trace = self.trace_var.get()
+            live = eng.smooth if (eng.smooth is not None and eng.smooth.shape == spec.power.shape) else None
+            y_int = dsp.to_db(spec.power)
+            y_live = dsp.to_db(live) if live is not None else y_int
+            if trace == "Live":
+                main, main_lbl, second = y_live, "live", None
+            elif trace == "Integrated":
+                main, main_lbl, second = y_int, "integrated", None
+            else:
+                main, main_lbl, second = y_int, "integrated", y_live
+            self.line_int.set_data(f_mhz, main)
+            self.line_int.set_label(main_lbl)
+            self.line_blk.set_visible(second is not None)
+            if second is not None:
+                self.line_blk.set_data(f_mhz, second)
             show_off = self.off is not None and self.off.power.shape == spec.power.shape
             self.line_off.set_visible(show_off)
             if show_off:
@@ -719,22 +747,66 @@ class SpectrometerView(ctk.CTkFrame):
                           if ln.get_visible()])
             self.ax.set_xlabel("Frequency [MHz]", color=DIM, fontsize=9)
             self.ax.set_ylabel("Power [dB, relative]", color=DIM, fontsize=9)
-            self._autoscale(f_mhz, y, mode)
+            rescaled = self._autoscale(f_mhz, main, mode)
             self.title.set_text("Spectrum  ·  %.4f MHz  ·  %.3f MS/s  ·  gain %s"
                                 % (s.center_freq_hz / 1e6, s.sample_rate_hz / 1e6,
                                    "auto" if s.gain_db is None else "%.1f dB" % s.gain_db))
+        if rescaled or labels != (self.ax.get_xlabel(), self.ax.get_ylabel()):
+            self._full_redraw = True
+        self._update_waterfall(eng, f_mhz, s.block_s)
+        self._blit()
 
+    # -------------------------------------------------------------- drawing
+    def _update_waterfall(self, eng, f_mhz, block_s):
+        """Scrolling waterfall with a fixed time axis (newest line on top)."""
         wf = eng.waterfall_array()
-        if wf is not None and wf.shape[1] == f_mhz.size:
-            wf = wf[::-1]                      # newest on top
-            lo, hi_ = np.percentile(wf, [5, 99.7])
-            self.wf.set_data(wf)
-            self.wf.set_clim(lo, hi_ + 1e-6)
-            extent = (f_mhz[0], f_mhz[-1], wf.shape[0] * s.block_s, 0)
-            if extent != self._wf_extent:
-                self.wf.set_extent(extent)
-                self._wf_extent = extent
-        self.canvas.draw_idle()
+        if wf is None or wf.shape[1] != f_mhz.size:
+            return
+        rows = self.WF_ROWS
+        if self._wf_img is None or self._wf_img.shape[1] != f_mhz.size:
+            self._wf_img = np.full((rows, f_mhz.size), np.nan, dtype=np.float32)
+            self._clim = None
+        k = min(rows, wf.shape[0])
+        self._wf_img[:] = np.nan
+        self._wf_img[:k] = wf[::-1][:k]
+        self.wf.set_data(self._wf_img)
+        lo, hi_ = np.percentile(wf[-min(50, wf.shape[0]):], [5, 99.7])
+        if self._clim is None:
+            self._clim = (lo, hi_)
+        else:                       # change the colours slowly: no flicker
+            a = 0.1
+            self._clim = ((1 - a) * self._clim[0] + a * lo, (1 - a) * self._clim[1] + a * hi_)
+        self.wf.set_clim(self._clim[0], self._clim[1] + 1e-6)
+        extent = (f_mhz[0], f_mhz[-1], rows * block_s, 0)
+        if extent != self._wf_extent:
+            self.wf.set_extent(extent)
+            self.axw.set_xlim(f_mhz[0], f_mhz[-1])
+            self.axw.set_ylim(rows * block_s, 0)
+            self._wf_extent = extent
+            self._full_redraw = True
+
+    def _animated(self):
+        return [self.line_blk, self.line_off, self.line_int, self.title, self.wf]
+
+    def _on_draw(self, event):
+        """After a full redraw: remember the static background, draw the data."""
+        self._bg = self.canvas.copy_from_bbox(self.fig.bbox)
+        self._draw_animated()
+
+    def _draw_animated(self):
+        for art in self._animated():
+            if art.get_visible():
+                art.axes.draw_artist(art)
+
+    def _blit(self):
+        """Redraw only curves and waterfall; axes/ticks are redrawn only when they change."""
+        if self._full_redraw or self._bg is None or self.toolbar.mode:
+            self._full_redraw = False
+            self.canvas.draw_idle()
+            return
+        self.canvas.restore_region(self._bg)
+        self._draw_animated()
+        self.canvas.blit(self.fig.bbox)
 
     def _legend(self, lines):
         """Show a legend only when more than one curve is on screen."""
@@ -742,6 +814,7 @@ class SpectrometerView(ctk.CTkFrame):
         if key == self._leg_key:
             return
         self._leg_key = key
+        self._full_redraw = True
         if self.leg is not None:
             self.leg.remove()
             self.leg = None
@@ -751,29 +824,41 @@ class SpectrometerView(ctk.CTkFrame):
                                       labelcolor=FG)
 
     def _autoscale(self, x, y, mode):
-        """Rescale unless the user is zooming with the toolbar."""
+        """Keep the axes steady: change the y range only when the data leave it
+        (or use far less of it), rounded to whole steps. Returns True if changed."""
         if self.toolbar.mode:              # zooming/panning: stop auto-scaling
             self.autoscale_var.set(False)
-            return
+            return False
         if not self.autoscale_var.get():
-            return
-        good = np.isfinite(y)
-        if not good.any():
-            return
+            return False
+        y = np.asarray(y)
         n = y.size
         k = int(n * 0.03)
         core = y[k:n - k] if n > 2 * k + 4 else y
         core = core[np.isfinite(core)]
-        lo, hi_ = np.percentile(core, [0.5, 99.8])
-        pad = 0.08 * (hi_ - lo or 1.0)
-        if mode != self._mode_drawn or not hasattr(self, "_ylim"):
-            self._ylim = (lo - pad, hi_ + pad)
-        else:   # smooth the limits so the plot does not jump every frame
-            a = 0.3
-            self._ylim = ((1 - a) * self._ylim[0] + a * (lo - pad), (1 - a) * self._ylim[1] + a * (hi_ + pad))
-        self.ax.set_xlim(x[0], x[-1])
-        self.ax.set_ylim(*self._ylim)
+        if core.size == 0:
+            return False
+        lo, hi_ = np.percentile(core, [0.5, 99.9])
+        span = max(hi_ - lo, 1e-9)
+        if mode == "spec":
+            step = 5.0 if span > 8 else (2.0 if span > 3 else 1.0)
+        else:
+            mag = 10 ** np.floor(np.log10(span / 4))
+            step = mag * min((1, 2, 5, 10), key=lambda m: abs(span / 4 - m * mag))
+        want = (np.floor((lo - 0.05 * span) / step) * step, np.ceil((hi_ + 0.05 * span) / step) * step)
+        cur = self._ylim
+        changed = False
+        if (cur is None or mode != self._mode_drawn or lo < cur[0] or hi_ > cur[1]
+                or (cur[1] - cur[0]) > 2.0 * (want[1] - want[0]) + 2 * step):
+            self._ylim = want
+            self.ax.set_ylim(*want)
+            changed = True
+        xl = (float(x[0]), float(x[-1])) if x[0] < x[-1] else (float(x[-1]), float(x[0]))
+        if tuple(round(v, 6) for v in self.ax.get_xlim()) != tuple(round(v, 6) for v in xl):
+            self.ax.set_xlim(*xl)
+            changed = True
         self._mode_drawn = mode
+        return changed
 
     def _on_click(self, ev):
         """Double-click on the spectrum or waterfall: tune to that frequency."""

@@ -83,6 +83,7 @@ def reduce_hi(on, off=None, site=None, tsys_k=None, line_window_kms=(-150.0, 150
     k = int(n * 0.08)
     inner = np.zeros(n, bool)
     inner[k:n - k] = True
+    sig = np.where(inner, sig, np.nan)      # band edges (filter roll-off) are not usable
     in_line = (v_lsr >= lo) & (v_lsr <= hi) & inner
     outside = (~in_line) & inner & np.isfinite(sig)
     rms = float(np.nanstd(sig[outside])) if outside.sum() > 3 else float("nan")

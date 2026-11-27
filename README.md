@@ -20,8 +20,9 @@ BERT mount software is included.
 - **Plug and play**: with the input *RTL-SDR (USB)* Pancar connects as soon as
   a dongle is plugged in, and reconnects by itself if it is unplugged or busy.
 - **Spectrum and waterfall**: Welch-averaged FFT (256–8192 channels), live
-  waterfall, integrated trace plus an optional smoothed live trace (like
-  SDR#), zoom and pan. Double-click the spectrum or waterfall to tune there.
+  scrolling waterfall, choice of *Live* (smoothed, like SDR#), *Integrated*
+  or *Both* traces, steady axes, ~10 frames/s, zoom and pan. Double-click the
+  spectrum or waterfall to tune there.
 - **Long integration**: running average with the expected radiometer noise
   (1/√(B·t)). It can auto-save every *N* seconds for drift scans and maps.
 - **HI 21 cm mode**:
